@@ -2,135 +2,121 @@ import express from 'express';
 import Database from 'better-sqlite3';
 
 const app = express();
-
 app.use(express.json());
 
-app.get('/', (req, res) => {
-  return res.status(200).send({'message': 'SHIPTIVITY API. Read documentation to see API docs'});
-});
-
-// We are keeping one connection alive for the rest of the life application for simplicity
 const db = new Database('./clients.db');
-
-// Don't forget to close connection when server gets terminated
-const closeDb = () => db.close();
-process.on('SIGTERM', closeDb);
-process.on('SIGINT', closeDb);
-
-/**
- * Validate id input
- * @param {any} id
- */
-const validateId = (id) => {
-  if (Number.isNaN(id)) {
-    return {
-      valid: false,
-      messageObj: {
-      'message': 'Invalid id provided.',
-      'long_message': 'Id can only be integer.',
-      },
-    };
-  }
-  const client = db.prepare('select * from clients where id = ? limit 1').get(id);
-  if (!client) {
-    return {
-      valid: false,
-      messageObj: {
-      'message': 'Invalid id provided.',
-      'long_message': 'Cannot find client with that id.',
-      },
-    };
-  }
-  return {
-    valid: true,
-  };
-}
+const VALID_STATUSES = ['backlog', 'in-progress', 'complete'];
+const getAllClients = () => db.prepare(
+  `SELECT * FROM clients
+   ORDER BY CASE status
+     WHEN 'backlog' THEN 0
+     WHEN 'in-progress' THEN 1
+     WHEN 'complete' THEN 2
+     ELSE 3 END, priority ASC, id ASC`
+).all();
 
 /**
- * Validate priority input
- * @param {any} priority
+ * Move a client to a lane/priority, shifting other clients to keep
+ * priorities unique, contiguous and 1-based in each affected lane.
+ * All updates are atomic: a failed statement rolls back the whole move.
  */
-const validatePriority = (priority) => {
-  if (Number.isNaN(priority)) {
-    return {
-      valid: false,
-      messageObj: {
-      'message': 'Invalid priority provided.',
-      'long_message': 'Priority can only be positive integer.',
-      },
-    };
-  }
-  return {
-    valid: true,
-  }
-}
+const moveClient = db.transaction((clientId, requestedStatus, requestedPriority) => {
+  const all = getAllClients();
+  const moving = all.find(client => client.id === clientId);
+  if (!moving) throw new Error('Client not found');
 
-/**
- * Get all of the clients. Optional filter 'status'
- * GET /api/v1/clients?status={status} - list all clients, optional parameter status: 'backlog' | 'in-progress' | 'complete'
- */
+  const oldStatus = moving.status;
+  const newStatus = requestedStatus === undefined ? oldStatus : requestedStatus;
+  const remaining = all.filter(client => client.id !== clientId);
+  const destination = remaining.filter(client => client.status === newStatus);
+
+  let insertAt;
+  if (requestedPriority !== undefined) {
+    insertAt = Math.min(requestedPriority - 1, destination.length);
+  } else if (newStatus === oldStatus) {
+    // A status-only no-op (or an empty body) must not change the order.
+    insertAt = all.filter(client => client.status === oldStatus)
+      .findIndex(client => client.id === clientId);
+  } else {
+    // Without a priority, put a cross-lane move at the bottom.
+    insertAt = destination.length;
+  }
+  destination.splice(insertAt, 0, { ...moving, status: newStatus });
+
+  const update = db.prepare('UPDATE clients SET status = ?, priority = ? WHERE id = ?');
+  for (const status of new Set([oldStatus, newStatus])) {
+    const lane = status === newStatus
+      ? destination
+      : remaining.filter(client => client.status === status);
+    lane.forEach((client, index) => update.run(status, index + 1, client.id));
+  }
+  return getAllClients();
+});
+
+app.get('/', (req, res) => res.status(200).json({
+  message: 'SHIPTIVITY API. Read documentation to see API docs',
+}));
+
 app.get('/api/v1/clients', (req, res) => {
-  const status = req.query.status;
-  if (status) {
-    // status can only be either 'backlog' | 'in-progress' | 'complete'
-    if (status !== 'backlog' && status !== 'in-progress' && status !== 'complete') {
-      return res.status(400).send({
-        'message': 'Invalid status provided.',
-        'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
-      });
-    }
-    const clients = db.prepare('select * from clients where status = ?').all(status);
-    return res.status(200).send(clients);
+  const { status } = req.query;
+  if (status !== undefined && !VALID_STATUSES.includes(status)) {
+    return res.status(400).json({
+      message: 'Invalid status provided.',
+      long_message: 'Status must be backlog, in-progress, or complete.',
+    });
   }
-  const statement = db.prepare('select * from clients');
-  const clients = statement.all();
-  return res.status(200).send(clients);
+  const clients = getAllClients();
+  return res.status(200).json(status === undefined
+    ? clients : clients.filter(client => client.status === status));
 });
 
-/**
- * Get a client based on the id provided.
- * GET /api/v1/clients/{client_id} - get client by id
- */
 app.get('/api/v1/clients/:id', (req, res) => {
-  const id = parseInt(req.params.id , 10);
-  const { valid, messageObj } = validateId(id);
-  if (!valid) {
-    res.status(400).send(messageObj);
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return res.status(400).json({ message: 'Invalid id provided.' });
   }
-  return res.status(200).send(db.prepare('select * from clients where id = ?').get(id));
+  const client = db.prepare('SELECT * FROM clients WHERE id = ?').get(id);
+  if (!client) return res.status(404).json({ message: 'Client not found.' });
+  return res.status(200).json(client);
 });
 
-/**
- * Update client information based on the parameters provided.
- * When status is provided, the client status will be changed
- * When priority is provided, the client priority will be changed with the rest of the clients accordingly
- * Note that priority = 1 means it has the highest priority (should be on top of the swimlane).
- * No client on the same status should not have the same priority.
- * This API should return list of clients on success
- *
- * PUT /api/v1/clients/{client_id} - change the status of a client
- *    Data:
- *      status (optional): 'backlog' | 'in-progress' | 'complete',
- *      priority (optional): integer,
- *
- */
 app.put('/api/v1/clients/:id', (req, res) => {
-  const id = parseInt(req.params.id , 10);
-  const { valid, messageObj } = validateId(id);
-  if (!valid) {
-    res.status(400).send(messageObj);
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return res.status(400).json({ message: 'Invalid id provided.' });
   }
-
-  let { status, priority } = req.body;
-  let clients = db.prepare('select * from clients').all();
-  const client = clients.find(client => client.id === id);
-
-  /* ---------- Update code below ----------*/
-
-
-
-  return res.status(200).send(clients);
+  if (!db.prepare('SELECT id FROM clients WHERE id = ?').get(id)) {
+    return res.status(404).json({ message: 'Client not found.' });
+  }
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ message: 'A JSON object is required.' });
+  }
+  const { status, priority } = body;
+  if (status !== undefined && !VALID_STATUSES.includes(status)) {
+    return res.status(400).json({
+      message: 'Invalid status provided.',
+      long_message: 'Status must be backlog, in-progress, or complete.',
+    });
+  }
+  if (priority !== undefined && (!Number.isSafeInteger(priority) || priority < 1)) {
+    return res.status(400).json({
+      message: 'Invalid priority provided.',
+      long_message: 'Priority must be a positive integer.',
+    });
+  }
+  try {
+    return res.status(200).json(moveClient(id, status, priority));
+  } catch (error) {
+    console.error('Could not save client movement:', error);
+    return res.status(500).json({ message: 'Could not save client movement.' });
+  }
 });
 
-app.listen(3001);
-console.log('app running on port ', 3001);
+const server = app.listen(3001, () => console.log('app running on port 3001'));
+const shutdown = () => server.close(() => {
+  db.close();
+  process.exit(0);
+});
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
